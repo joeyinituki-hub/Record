@@ -1,0 +1,11 @@
+{
+  "name": "kafdino-v2-container-tools",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Pinned command-line tools for the Kafdino Sandbox v2 image.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.241",
+    "@openai/codex": "0.149.0",
+    "playwright": "1.62.1"
+  }
+}

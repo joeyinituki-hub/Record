@@ -1,0 +1,12 @@
+# Set the notification token locally. Keep both files out of version control.
+notify = ["sh", "-c", "curl -fsS --max-time 3 -H 'X-Notify-Token: REPLACE_WITH_TOKEN' --data-raw 'Codex: turn complete' http://host.docker.internal:42729/notify/ >/dev/null 2>&1 || true"]
+
+[features]
+hooks = true
+
+[[hooks.PermissionRequest]]
+matcher = ".*"
+
+[[hooks.PermissionRequest.hooks]]
+type = "command"
+command = "curl -fsS --max-time 3 -H 'X-Notify-Token: REPLACE_WITH_TOKEN' --data-raw 'Codex: permission requested' http://host.docker.internal:42729/notify/ >/dev/null 2>&1 || true"

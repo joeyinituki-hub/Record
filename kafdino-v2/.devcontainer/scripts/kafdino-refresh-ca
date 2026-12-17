@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target_dir="${HOME}/.kafdino"
+target="${target_dir}/combined-ca.pem"
+temp="${target}.tmp"
+
+mkdir -p "$target_dir"
+chmod 0700 "$target_dir"
+
+cat /etc/ssl/certs/ca-certificates.crt >"$temp"
+chmod 0600 "$temp"
+mv -f "$temp" "$target"

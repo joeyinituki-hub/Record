@@ -1,0 +1,14 @@
+# 运行时凭据 / 日志,绝不入版本控制
+notify-bridge/token.txt
+notify-bridge/*.log
+
+# 真 master 文件(含真 token / API key,本地保留,git 不跟踪)
+# 如果以后想给别人 clone,放占位版的 sandbox-settings.example.json / codex-config.example.toml 即可
+sandbox-settings.json
+codex-config.toml
+
+# 系统 / 编辑器临时文件
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/

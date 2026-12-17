@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Bridge Codex choice prompts to the host without rescanning old transcripts."""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+RECENT_SECONDS = 24 * 60 * 60
+STARTUP_TAIL_LINES = 200
+STARTUP_TAIL_BYTES = 2 * 1024 * 1024
+POLL_SECONDS = 1.0
+RETRY_SECONDS = 5.0
+RESCAN_SECONDS = 60.0
+
+IN_MODIFY = 0x00000002
+IN_CLOSE_WRITE = 0x00000008
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+IN_DELETE_SELF = 0x00000400
+IN_MOVE_SELF = 0x00000800
+IN_Q_OVERFLOW = 0x00004000
+IN_IGNORED = 0x00008000
+IN_ISDIR = 0x40000000
+WATCH_MASK = (
+    IN_MODIFY
+    | IN_CLOSE_WRITE
+    | IN_MOVED_TO
+    | IN_CREATE
+    | IN_DELETE_SELF
+    | IN_MOVE_SELF
+)
+EVENT_HEADER = struct.Struct("iIII")
+
+
+def env_path(name: str, default: Path) -> Path:
+    value = os.environ.get(name)
+    return Path(value).expanduser() if value else default
+
+
+HOME = Path.home()
+CODEX_HOME = env_path("CODEX_HOME", HOME / ".codex")
+SESSION_ROOT = env_path("KAFDINO_CODEX_SESSION_ROOT", CODEX_HOME / "sessions")
+STATE_ROOT = env_path(
+    "KAFDINO_CODEX_WATCH_STATE_ROOT", HOME / ".kafdino" / "codex-input-watch"
+)
+RUNTIME_ROOT = env_path(
+    "KAFDINO_CODEX_WATCH_RUNTIME_ROOT",
+    Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "kafdino-codex-input-watch",
+)
+SEEN_FILE = STATE_ROOT / "seen-request-ids"
+LOG_FILE = STATE_ROOT / "watcher.log"
+PID_FILE = RUNTIME_ROOT / "watcher.pid"
+NOTIFY_PROGRAM = os.environ.get("KAFDINO_CODEX_NOTIFY", "kafdino-notify")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def append_log(message: str) -> None:
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as stream:
+            stream.write(f"{utc_now()} {message}\n")
+    except OSError:
+        pass
+
+
+def watcher_is_running() -> bool:
+    try:
+        raw_pid = PID_FILE.read_text(encoding="ascii").strip()
+        if not raw_pid.isdigit():
+            return False
+        pid = int(raw_pid)
+        os.kill(pid, 0)
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return b"kafdino-watch-codex-input" in cmdline
+    except (OSError, ValueError):
+        return False
+
+
+def ensure_watcher() -> int:
+    try:
+        RUNTIME_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        RUNTIME_ROOT.chmod(0o700)
+    except OSError:
+        return 1
+    if watcher_is_running():
+        return 0
+    try:
+        PID_FILE.unlink(missing_ok=True)
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--run"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        return 1
+    for _ in range(20):
+        if watcher_is_running():
+            return 0
+        time.sleep(0.05)
+    return 1
+
+
+def request_id(record: dict, raw_line: bytes) -> str:
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        payload = {}
+    for value in (
+        payload.get("call_id"),
+        record.get("call_id"),
+        payload.get("id"),
+        record.get("id"),
+    ):
+        if isinstance(value, str) and value:
+            return value
+    return hashlib.sha256(raw_line).hexdigest()
+
+
+def is_choice_request(record: dict) -> bool:
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        payload = {}
+    return (
+        payload.get("name") == "request_user_input"
+        or record.get("name") == "request_user_input"
+        or record.get("method") == "item/tool/requestUserInput"
+        or payload.get("method") == "item/tool/requestUserInput"
+    )
+
+
+def output_request_id(record: dict) -> str | None:
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("call_id")
+    if payload.get("type") == "function_call_output" and isinstance(value, str):
+        return value
+    return None
+
+
+def decode_records(lines: list[bytes]) -> tuple[dict[str, bytes], set[str]]:
+    requests: dict[str, bytes] = {}
+    completed: set[str] = set()
+    for raw_line in lines:
+        try:
+            record = json.loads(raw_line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        completed_id = output_request_id(record)
+        if completed_id:
+            completed.add(completed_id)
+        if is_choice_request(record):
+            requests[request_id(record, raw_line)] = raw_line
+    return requests, completed
+
+
+def read_tail(path: Path) -> list[bytes]:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as stream:
+            start = max(0, size - STARTUP_TAIL_BYTES)
+            stream.seek(start)
+            data = stream.read()
+        if start and b"\n" in data:
+            data = data.split(b"\n", 1)[1]
+        return data.splitlines()[-STARTUP_TAIL_LINES:]
+    except OSError:
+        return []
+
+
+def recent_jsonl_files() -> list[Path]:
+    cutoff = time.time() - RECENT_SECONDS
+    result: list[Path] = []
+    if not SESSION_ROOT.is_dir():
+        return result
+    try:
+        for directory, _, names in os.walk(SESSION_ROOT):
+            for name in names:
+                if not name.endswith(".jsonl"):
+                    continue
+                path = Path(directory) / name
+                try:
+                    if path.stat().st_mtime >= cutoff:
+                        result.append(path)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return result
+
+
+@dataclass
+class FileState:
+    inode: int
+    offset: int
+    partial: bytes = b""
+
+
+class ChoiceWatcher:
+    def __init__(self) -> None:
+        self.files: dict[Path, FileState] = {}
+        self.pending: dict[str, bytes] = {}
+        self.event_lock = (STATE_ROOT / "watcher.lock").open("a+b")
+        self.stop_requested = False
+
+    def initialize_file(self, path: Path) -> None:
+        try:
+            stat = path.stat()
+        except OSError:
+            return
+        requests, completed = decode_records(read_tail(path))
+        self.pending.update(
+            (item_id, line)
+            for item_id, line in requests.items()
+            if item_id not in completed
+        )
+        for item_id in completed:
+            self.pending.pop(item_id, None)
+        self.files[path] = FileState(stat.st_ino, stat.st_size)
+
+    def process_file(self, path: Path) -> None:
+        try:
+            stat = path.stat()
+        except OSError:
+            self.files.pop(path, None)
+            return
+        state = self.files.get(path)
+        if state is None:
+            state = FileState(stat.st_ino, 0)
+            self.files[path] = state
+        elif state.inode != stat.st_ino or stat.st_size < state.offset:
+            self.initialize_file(path)
+            return
+        if stat.st_size == state.offset:
+            return
+        try:
+            with path.open("rb") as stream:
+                stream.seek(state.offset)
+                chunk = stream.read()
+        except OSError:
+            return
+        state.offset += len(chunk)
+        data = state.partial + chunk
+        parts = data.split(b"\n")
+        state.partial = parts.pop() if parts else data
+        requests, completed = decode_records(parts)
+        for item_id in completed:
+            self.pending.pop(item_id, None)
+        for item_id, line in requests.items():
+            if item_id not in completed:
+                self.pending[item_id] = line
+
+    def notify_if_new(self, item_id: str) -> bool:
+        try:
+            fcntl.flock(self.event_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        try:
+            try:
+                seen = set(SEEN_FILE.read_text(encoding="utf-8").splitlines())
+            except OSError:
+                seen = set()
+            if item_id in seen:
+                return True
+            try:
+                result = subprocess.run(
+                    [NOTIFY_PROGRAM, "--codex-input"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                result = None
+            if result is None or result.returncode != 0:
+                append_log(f"notification failed request={item_id}; will retry")
+                return False
+            with SEEN_FILE.open("a", encoding="utf-8") as stream:
+                stream.write(f"{item_id}\n")
+            append_log(f"choice request={item_id}")
+            return True
+        finally:
+            fcntl.flock(self.event_lock, fcntl.LOCK_UN)
+
+    def drain_pending(self) -> None:
+        for item_id in list(self.pending):
+            if self.notify_if_new(item_id):
+                self.pending.pop(item_id, None)
+
+    def initial_scan(self) -> None:
+        for path in recent_jsonl_files():
+            self.initialize_file(path)
+        self.drain_pending()
+
+    def rescan_changed_files(self) -> None:
+        current = set(recent_jsonl_files())
+        for path in current:
+            if path in self.files:
+                self.process_file(path)
+            else:
+                self.initialize_file(path)
+        for path in set(self.files) - current:
+            self.files.pop(path, None)
+        self.drain_pending()
+
+
+class Inotify:
+    def __init__(self) -> None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        self._add_watch = libc.inotify_add_watch
+        self._add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        self._add_watch.restype = ctypes.c_int
+        init = libc.inotify_init1
+        init.argtypes = [ctypes.c_int]
+        init.restype = ctypes.c_int
+        self.fd = init(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.fd < 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        self.paths: dict[int, Path] = {}
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+    def add_directory(self, path: Path) -> None:
+        wd = self._add_watch(self.fd, os.fsencode(path), WATCH_MASK)
+        if wd < 0:
+            code = ctypes.get_errno()
+            if code not in (errno.ENOENT, errno.ENOTDIR, errno.EACCES):
+                raise OSError(code, os.strerror(code), str(path))
+            return
+        self.paths[wd] = path
+
+    def add_tree(self, root: Path) -> None:
+        if not root.is_dir():
+            return
+        for directory, _, _ in os.walk(root):
+            self.add_directory(Path(directory))
+
+    def events(self, timeout: float) -> list[tuple[Path | None, int]]:
+        ready, _, _ = select.select([self.fd], [], [], timeout)
+        if not ready:
+            return []
+        try:
+            data = os.read(self.fd, 256 * 1024)
+        except BlockingIOError:
+            return []
+        result: list[tuple[Path | None, int]] = []
+        offset = 0
+        while offset + EVENT_HEADER.size <= len(data):
+            wd, mask, _, name_length = EVENT_HEADER.unpack_from(data, offset)
+            offset += EVENT_HEADER.size
+            raw_name = data[offset : offset + name_length].split(b"\0", 1)[0]
+            offset += name_length
+            parent = self.paths.get(wd)
+            path = parent / os.fsdecode(raw_name) if parent and raw_name else parent
+            if mask & IN_IGNORED:
+                self.paths.pop(wd, None)
+            result.append((path, mask))
+        return result
+
+
+def run_incremental_watcher(watcher: ChoiceWatcher) -> None:
+    watcher.initial_scan()
+    try:
+        if not SESSION_ROOT.is_dir():
+            raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), str(SESSION_ROOT))
+        monitor = Inotify()
+        monitor.add_tree(SESSION_ROOT)
+        # Close the small race between the initial offsets and installing the
+        # directory watches. This reads only bytes appended during setup.
+        watcher.rescan_changed_files()
+    except OSError as exc:
+        append_log(f"inotify unavailable; using incremental polling: {exc}")
+        while not watcher.stop_requested:
+            watcher.rescan_changed_files()
+            time.sleep(POLL_SECONDS)
+        return
+
+    append_log("watcher started mode=inotify")
+    next_rescan = time.monotonic() + RESCAN_SECONDS
+    try:
+        while not watcher.stop_requested:
+            timeout = RETRY_SECONDS if watcher.pending else RESCAN_SECONDS
+            for path, mask in monitor.events(timeout):
+                if mask & IN_Q_OVERFLOW:
+                    watcher.rescan_changed_files()
+                    continue
+                if path is None:
+                    continue
+                if mask & IN_ISDIR:
+                    if mask & (IN_CREATE | IN_MOVED_TO):
+                        monitor.add_tree(path)
+                        watcher.rescan_changed_files()
+                    continue
+                if path.suffix == ".jsonl" and mask & (
+                    IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO
+                ):
+                    watcher.process_file(path)
+            watcher.drain_pending()
+            if time.monotonic() >= next_rescan:
+                watcher.rescan_changed_files()
+                next_rescan = time.monotonic() + RESCAN_SECONDS
+    finally:
+        monitor.close()
+
+
+def run_watcher() -> int:
+    try:
+        STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        RUNTIME_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        STATE_ROOT.chmod(0o700)
+        RUNTIME_ROOT.chmod(0o700)
+        SEEN_FILE.touch(mode=0o600, exist_ok=True)
+        lifetime_lock = (RUNTIME_ROOT / "watcher.lock").open("a+b")
+        fcntl.flock(lifetime_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, BlockingIOError):
+        return 0
+
+    PID_FILE.write_text(f"{os.getpid()}\n", encoding="ascii")
+    PID_FILE.chmod(0o600)
+    watcher = ChoiceWatcher()
+
+    def request_stop(_signum: int, _frame: object) -> None:
+        watcher.stop_requested = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    try:
+        run_incremental_watcher(watcher)
+    finally:
+        try:
+            if PID_FILE.read_text(encoding="ascii").strip() == str(os.getpid()):
+                PID_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        watcher.event_lock.close()
+        lifetime_lock.close()
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or sys.argv[1] not in {"--ensure", "--run"}:
+        print("usage: kafdino-watch-codex-input --ensure|--run", file=sys.stderr)
+        return 2
+    return ensure_watcher() if sys.argv[1] == "--ensure" else run_watcher()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

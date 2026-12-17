@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Copy only the user state that Kafdino explicitly promises to preserve when
+# creating a fresh home volume.  In particular, do not copy the whole
+# .vscode-server tree: that would also carry unrelated extensions, caches,
+# terminals, and credentials.
+#
+# VS Code SecretStorage for a remote extension is normally kept in the local
+# VS Code user-data directory.  FreshWorkspace mounts that project-local
+# directory at /host-vscode-user-data so this helper can validate the selected
+# CodexSwitch entries without copying the host database into the new home.
+python3 - /source /target <<'PY'
+import json
+import os
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+
+source_root = Path(sys.argv[1])
+target_root = Path(sys.argv[2])
+target_root.mkdir(parents=True, exist_ok=True)
+image_home = Path("/home/coder")
+
+
+def reject_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"refusing to migrate symlink: {path}")
+
+
+def copy_file(relative: str, mode: int | None = None) -> bool:
+    source = source_root / relative
+    if not source.exists():
+        return False
+    reject_symlink(source)
+    if not source.is_file():
+        raise RuntimeError(f"expected a regular file: {source}")
+    destination = target_root / relative
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
+    if mode is not None:
+        destination.chmod(mode)
+    return True
+
+
+def copy_tree(relative: str) -> bool:
+    source = source_root / relative
+    if not source.exists():
+        return False
+    reject_symlink(source)
+    if not source.is_dir():
+        raise RuntimeError(f"expected a directory: {source}")
+    destination = target_root / relative
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, destination, symlinks=True, dirs_exist_ok=True)
+    return True
+
+
+def seed_image_home() -> None:
+    # The migration container still exposes the image's baked-in coder home.
+    # Seed only that clean skeleton; never seed from the old mounted home.
+    if not image_home.is_dir():
+        return
+    for source in image_home.iterdir():
+        destination = target_root / source.name
+        if destination.exists() or destination.is_symlink():
+            continue
+        if source.is_symlink():
+            destination.symlink_to(os.readlink(source), target_is_directory=source.is_dir())
+        elif source.is_dir():
+            shutil.copytree(source, destination, symlinks=True)
+        else:
+            shutil.copy2(source, destination)
+
+
+def account_count(index_path: Path) -> int:
+    try:
+        payload = json.loads(index_path.read_text(encoding="utf-8"))
+        accounts = payload.get("accounts", [])
+        return len(accounts) if isinstance(accounts, list) else 0
+    except (OSError, ValueError, TypeError):
+        return 0
+
+
+def is_codex_switch_secret(key: object) -> bool:
+    if not isinstance(key, str) or not key.startswith("secret://"):
+        return False
+    try:
+        descriptor = json.loads(key[len("secret://"):])
+    except (ValueError, TypeError):
+        return False
+    return (
+        isinstance(descriptor, dict)
+        and descriptor.get("extensionId") == "local.codex-switch"
+        and isinstance(descriptor.get("key"), str)
+        and descriptor["key"].startswith("codexSwitch.account.")
+    )
+
+
+def read_secret_rows(source_db: Path) -> list[tuple[object, object]]:
+    if not source_db.is_file():
+        return []
+    try:
+        source_connection = sqlite3.connect(
+            f"file:{source_db}?mode=ro", uri=True, timeout=2
+        )
+        try:
+            table = source_connection.execute(
+                "select name from sqlite_master where type = 'table' and name = 'ItemTable'"
+            ).fetchone()
+            if not table:
+                return []
+            rows = source_connection.execute(
+                "select key, value from ItemTable where key like 'secret://%'"
+            ).fetchall()
+        finally:
+            source_connection.close()
+    except sqlite3.Error as error:
+        raise RuntimeError(f"unable to read VS Code SecretStorage: {error}") from error
+
+    return [(key, value) for key, value in rows if is_codex_switch_secret(key)]
+
+
+def write_secret_rows(destination_db: Path, selected: list[tuple[object, object]]) -> None:
+    if not selected:
+        return
+
+    destination_db.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        destination_connection = sqlite3.connect(destination_db)
+        try:
+            destination_connection.execute(
+                "create table if not exists ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"
+            )
+            destination_connection.executemany(
+                "insert or replace into ItemTable (key, value) values (?, ?)", selected
+            )
+            destination_connection.commit()
+        finally:
+            destination_connection.close()
+    except sqlite3.Error as error:
+        raise RuntimeError(f"unable to write VS Code SecretStorage: {error}") from error
+
+
+seed_image_home()
+copied = []
+if copy_file(".codex/auth.json", 0o600):
+    copied.append("Codex auth.json")
+if copy_tree(".codex/skills"):
+    copied.append("Codex skills")
+
+account_total = 0
+secret_total = 0
+for server_name in (".vscode-server", ".vscode-server-insiders"):
+    settings_relative = f"{server_name}/data/User/settings.json"
+    if copy_file(settings_relative, 0o600):
+        copied.append(f"VS Code {server_name} user settings")
+
+    index_relative = f"{server_name}/data/User/globalStorage/local.codex-switch/accounts-index.json"
+    index_path = source_root / index_relative
+    if copy_file(index_relative, 0o600):
+        copied.append(f"CodexSwitch {server_name} account index")
+        account_total += account_count(index_path)
+
+    source_db = source_root / f"{server_name}/data/User/globalStorage/state.vscdb"
+    destination_db = target_root / f"{server_name}/data/User/globalStorage/state.vscdb"
+    selected_secrets = read_secret_rows(source_db)
+    write_secret_rows(destination_db, selected_secrets)
+    if selected_secrets:
+        copied.append(f"CodexSwitch {server_name} SecretStorage")
+        secret_total += len(selected_secrets)
+
+host_secret_db = Path(
+    "/host-vscode-user-data/User/globalStorage/state.vscdb"
+)
+host_secrets = read_secret_rows(host_secret_db)
+if host_secrets:
+    # Keep these rows in the project-local VS Code user data.  Their encrypted
+    # values are bound to the local VS Code SecretStorage, so copying them into
+    # the remote home would not make them usable and would duplicate secrets.
+    copied.append("CodexSwitch host VS Code SecretStorage (kept in project user data)")
+    secret_total += len(host_secrets)
+
+if account_total > 0 and secret_total == 0:
+    raise RuntimeError(
+        "CodexSwitch 已保存账户，但未找到可迁移的 SecretStorage；为避免丢失账户，已取消创建新卷。"
+    )
+
+# A newly-created Docker volume is root-owned. Give the normal container user
+# ownership of the empty home so container-start can create its baseline dirs.
+try:
+    os.chown(target_root, 1001, 1001)
+except OSError as error:
+    raise RuntimeError(f"unable to assign fresh home ownership: {error}") from error
+for path in target_root.rglob("*"):
+    try:
+        os.chown(path, 1001, 1001, follow_symlinks=False)
+    except OSError as error:
+        raise RuntimeError(f"unable to assign migrated file ownership: {error}") from error
+
+print("Selective home migration completed.")
+print("Migrated: " + (", ".join(copied) if copied else "no optional state was present"))
+print(f"CodexSwitch accounts: {account_total}; SecretStorage entries: {secret_total}")
+PY

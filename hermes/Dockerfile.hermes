@@ -1,0 +1,34 @@
+ARG HERMES_BASE_IMAGE=nousresearch/hermes-agent:v2026.7.20
+FROM ${HERMES_BASE_IMAGE}
+
+USER root
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        gh \
+        jq \
+        openssh-client \
+        ripgrep \
+        rsync \
+        unzip \
+        zip \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --chown=0:0 runtime/ /opt/hermes-v2/
+RUN chmod 0755 \
+      /opt/hermes-v2/run-stack.sh \
+      /opt/hermes-v2/supervisor.py \
+      /opt/hermes-v2/healthcheck.py \
+      /opt/hermes-v2/backup_state.py \
+      /opt/hermes-v2/validate_backup.py \
+      /opt/hermes-v2/export_outbox.py \
+    && chmod 0644 /opt/hermes-v2/config.default.yaml \
+    && chmod 0555 /opt/hermes-v2 \
+    && (find /usr/bin /usr/sbin /bin /sbin -xdev -type f -perm /6000 -exec chmod a-s {} + 2>/dev/null || true)
+
+USER 10000:10000
+WORKDIR /opt/data/workspace
+
+ENTRYPOINT ["/opt/hermes-v2/run-stack.sh"]

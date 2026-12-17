@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# Some Dev Containers reconnect paths run postAttachCommand without rerunning
+# postStartCommand. Repair the notification watcher before doing extension work
+# so Codex choice prompts remain observable after every attach.
+if command -v kafdino-watch-codex-input >/dev/null 2>&1; then
+  if ! kafdino-watch-codex-input --ensure; then
+    printf 'Kafdino：Codex 选择题通知监听器未能启动。\n' >&2
+  fi
+fi
+
+extension_id="local.codex-switch"
+extension_version="0.1.2"
+extension_vsix="/opt/kafdino/vscode-extensions/codex-switch-0.1.2.vsix"
+server_data_dir="${VSCODE_AGENT_FOLDER:-${HOME}/.vscode-server}"
+extensions_dir="${server_data_dir}/extensions"
+bundle_marker="${extensions_dir}/.kafdino-codex-switch-vsix.sha256"
+force_codex_switch="${KAFDINO_FORCE_CODEX_SWITCH:-0}"
+
+find_running_code_server() {
+  local argument proc_cmdline
+
+  for proc_cmdline in /proc/[0-9]*/cmdline; do
+    [[ -r "${proc_cmdline}" ]] || continue
+    while IFS= read -r -d '' argument; do
+      case "${argument}" in
+        "${server_data_dir}"/bin/*/bin/code-server|\
+        "${server_data_dir}"/cli/servers/Stable-*/server/bin/code-server)
+          if [[ -x "${argument}" ]]; then
+            printf '%s\n' "${argument}"
+            return 0
+          fi
+          ;;
+      esac
+    done < "${proc_cmdline}"
+  done
+
+  return 1
+}
+
+find_code_server() {
+  local candidate selected=""
+
+  selected="$(find_running_code_server || true)"
+  if [[ -n "${selected}" ]]; then
+    printf '%s\n' "${selected}"
+    return 0
+  fi
+
+  for candidate in \
+    "${server_data_dir}"/bin/*/bin/code-server \
+    "${server_data_dir}"/cli/servers/Stable-*/server/bin/code-server \
+    /vscode/vscode-server/bin/linux-*/bin/code-server; do
+    if [[ -x "${candidate}" ]] && { [[ -z "${selected}" ]] || [[ "${candidate}" -nt "${selected}" ]]; }; then
+      selected="${candidate}"
+    fi
+  done
+
+  [[ -n "${selected}" ]] || return 1
+  printf '%s\n' "${selected}"
+}
+
+code_server="$(find_code_server || true)"
+if [[ -z "${code_server}" ]]; then
+  printf 'Kafdino：未找到容器侧 VS Code Server CLI，无法处理附带的 CodexSwitch。\n' >&2
+  exit 1
+fi
+
+code_server_args=(
+  --server-data-dir "${server_data_dir}"
+  --extensions-dir "${extensions_dir}"
+)
+
+list_installed_extensions() {
+  "${code_server}" "${code_server_args[@]}" --list-extensions --show-versions 2>/dev/null || true
+}
+
+is_extension_installed() {
+  local installed_extensions
+  installed_extensions="$(list_installed_extensions)"
+  grep -Fqix "${extension_id}@${extension_version}" <<<"${installed_extensions}"
+}
+
+if [[ "${KAFDINO_INSTALL_BUNDLED_EXTENSIONS:-1}" == "1" || "${force_codex_switch}" == "1" ]]; then
+  if [[ ! -r "${extension_vsix}" ]]; then
+    printf 'Kafdino：镜像缺少附带的 CodexSwitch 安装包；工作区其余功能不受影响。\n' >&2
+    exit 1
+  fi
+
+  if ! mkdir -p "${extensions_dir}"; then
+    printf 'Kafdino: unable to create VS Code Server extensions directory; check home volume permissions.\n' >&2
+    exit 1
+  fi
+
+  extension_bundle_hash="$(sha256sum "${extension_vsix}" 2>/dev/null | awk '{print $1}')"
+  if [[ ! "${extension_bundle_hash}" =~ ^[[:xdigit:]]{64}$ ]]; then
+    printf 'Kafdino: unable to calculate the CodexSwitch VSIX content fingerprint.\n' >&2
+    exit 1
+  fi
+
+  has_current_bundle() {
+    local installed_hash
+    [[ -r "${bundle_marker}" ]] || return 1
+    installed_hash="$(tr -d '[:space:]' < "${bundle_marker}" 2>/dev/null || true)"
+    [[ "${installed_hash}" == "${extension_bundle_hash}" ]] && is_extension_installed
+  }
+
+  if has_current_bundle; then
+    exit 0
+  fi
+
+  if ! "${code_server}" "${code_server_args[@]}" \
+      --install-extension "${extension_vsix}" --force; then
+    printf 'Kafdino：CodexSwitch 自动安装失败；请查看上方 VS Code Server 输出。\n' >&2
+    exit 1
+  fi
+  if ! is_extension_installed; then
+    printf 'Kafdino：VS Code Server 未能确认 CodexSwitch 安装结果。\n' >&2
+    exit 1
+  fi
+  printf 'Kafdino：CodexSwitch %s 已安装到容器侧。\n' "${extension_version}"
+  if ! printf '%s\n' "${extension_bundle_hash}" > "${bundle_marker}"; then
+    printf 'Kafdino: unable to persist the CodexSwitch VSIX content fingerprint; the next attach will reinstall it.\n' >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+installed_extensions="$(list_installed_extensions)"
+rm -f "${bundle_marker}"
+if grep -Fqix "${extension_id}" <<<"${installed_extensions}" ||
+   grep -Fqi "${extension_id}@" <<<"${installed_extensions}"; then
+  if ! "${code_server}" "${code_server_args[@]}" --uninstall-extension "${extension_id}"; then
+    printf 'Kafdino：CodexSwitch 自动移除失败；请查看上方 VS Code Server 输出。\n' >&2
+    exit 1
+  fi
+  if grep -Fqix "${extension_id}" <<<"$(list_installed_extensions)" ||
+     grep -Fqi "${extension_id}@" <<<"$(list_installed_extensions)"; then
+    printf 'Kafdino：VS Code Server 未能确认 CodexSwitch 移除结果。\n' >&2
+    exit 1
+  fi
+  printf 'Kafdino：CodexSwitch 已按设置从容器侧移除。\n'
+fi

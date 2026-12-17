@@ -1,0 +1,87 @@
+{
+  "name": "@@DISPLAY_NAME@@",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "..",
+    "args": {
+      "BASE_IMAGE": "@@BASE_IMAGE@@",
+      "KAFDINO_PROFILE": "@@PROFILE@@",
+      "APT_MIRROR": "@@MIRROR@@",
+      "NPM_REGISTRY": "@@NPM_REGISTRY@@",
+      "XRAY_VERSION": "@@XRAY_VERSION@@",
+      "XRAY_LINUX_AMD64_SHA256": "@@XRAY_LINUX_AMD64_SHA256@@"
+    }
+  },
+  "remoteUser": "coder",
+  "updateRemoteUserUID": false,
+  "workspaceFolder": "/workspace",
+  "workspaceMount": "source=@@WORKSPACE_VOLUME@@,target=/workspace,type=volume",
+  "mounts": [
+    "source=@@HOME_VOLUME@@,target=/home/coder,type=volume",
+    "source=${localWorkspaceFolder}/config,target=/opt/kafdino-config,type=bind,readonly",
+    "source=${localWorkspaceFolder}/.local/secrets,target=/opt/kafdino-runtime/secrets,type=bind,readonly",
+    "source=${localWorkspaceFolder}/.local/state,target=/opt/kafdino-runtime/state,type=bind,readonly"
+  ],
+  "portsAttributes": {
+    "1455": {
+      "label": "Codex ChatGPT login callback",
+      "onAutoForward": "silent",
+      "requireLocalPort": true,
+      "protocol": "http"
+    }
+  },
+  "initializeCommand": [
+    "powershell.exe",
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    "${localWorkspaceFolder}/host/Initialize.ps1",
+    "-Root",
+    "${localWorkspaceFolder}"
+  ],
+  "postStartCommand": "/usr/local/bin/kafdino-container-start",
+  "postAttachCommand": "/usr/local/bin/kafdino-install-vscode-extensions",
+  "runArgs": [
+    "--read-only",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges:true",
+    "--memory=@@MEMORY_LIMIT@@",
+    "--cpus=@@CPU_LIMIT@@",
+    "--pids-limit=512",
+    "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=512m",
+    "--tmpfs=/var/tmp:rw,noexec,nosuid,nodev,size=128m",
+    "--label=kafdino.project=v2",
+    "--label=kafdino.instance=@@INSTANCE_ID@@",
+    "--label=kafdino.runtime=@@RUNTIME_HASH@@",
+    "--hostname=kafdino-@@SHORT_ID@@"
+  ],
+  "containerEnv": {
+    "KAFDINO_INSTANCE_ID": "@@INSTANCE_ID@@",
+    "KAFDINO_SHORT_ID": "@@SHORT_ID@@",
+    "KAFDINO_NOTIFY_PORT": "@@NOTIFY_PORT@@",
+    "KAFDINO_NOTIFY_PATH": "/notify/@@SHORT_ID@@",
+    "KAFDINO_INSTALL_BUNDLED_EXTENSIONS": "@@INSTALL_BUNDLED_EXTENSIONS@@",
+    "KAFDINO_FORCE_CODEX_SWITCH": "@@FORCE_CODEX_SWITCH@@",
+    "CODEX_HOME": "/home/coder/.codex",
+    "HTTP_PROXY": "http://127.0.0.1:10809",
+    "HTTPS_PROXY": "http://127.0.0.1:10809",
+    "ALL_PROXY": "socks5h://127.0.0.1:10808",
+    "NO_PROXY": "host.docker.internal,127.0.0.1,localhost,::1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "openai.chatgpt",
+        "ms-python.python",
+        "ms-vscode.cpptools"
+      ],
+      "settings": {
+        "window.title": "@@DISPLAY_NAME@@",
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  },
+  "shutdownAction": "stopContainer"
+}

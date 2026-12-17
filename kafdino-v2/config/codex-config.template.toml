@@ -1,0 +1,25 @@
+# Kafdino Sandbox v2 — container-local Codex defaults.
+# Login state and later edits remain in the private Docker home volume.
+
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+model = "gpt-6-astra"
+model_reasoning_effort = "medium"
+notify = ["kafdino-notify", "--codex"]
+
+[features]
+hooks = true
+js_repl = true
+
+[[hooks.PermissionRequest]]
+matcher = ".*"
+
+[[hooks.PermissionRequest.hooks]]
+type = "command"
+command = "kafdino-notify 'Codex 等你批准'"
+
+[projects."/workspace"]
+trust_level = "trusted"
+
+[agents]
+max_concurrent_threads_per_session = 10

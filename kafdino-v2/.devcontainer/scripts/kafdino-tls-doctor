@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+extra_target=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --url)
+      extra_target="${2:-}"
+      shift 2
+      ;;
+    *)
+      printf '未知参数：%s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+targets=(
+  "https://api.openai.com"
+  "https://api.anthropic.com"
+  "https://registry.npmjs.org"
+)
+
+if [[ "$extra_target" == https://* ]]; then
+  targets=("$extra_target" "${targets[@]}")
+fi
+
+if [[ -r "${HOME}/.claude/settings.json" ]] && command -v jq >/dev/null 2>&1; then
+  custom_url="$(jq -r '.env.ANTHROPIC_BASE_URL // empty' "${HOME}/.claude/settings.json" 2>/dev/null || true)"
+  if [[ "$custom_url" == https://* ]]; then
+    targets=("$custom_url" "${targets[@]}")
+  fi
+fi
+
+status_json="$(kafdino-network --json status 2>/dev/null || true)"
+if ! jq -e '.ok == true and .data.running == true' <<<"$status_json" >/dev/null 2>&1; then
+  printf '本地 Xray 代理未运行；请先执行 kafdino-network start。\n' >&2
+  exit 1
+fi
+
+failed=0
+printf '%-42s  %-8s\n' "目标" "HTTPS"
+for target in "${targets[@]}"; do
+  state="FAIL"
+  if curl --silent --show-error --head --max-time 12 "$target" >/dev/null 2>&1; then
+    state="OK"
+  else
+    failed=1
+  fi
+  printf '%-42s  %-8s\n' "$target" "$state"
+done
+
+exit "$failed"

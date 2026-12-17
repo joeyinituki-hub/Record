@@ -1,0 +1,33 @@
+ARG HERMES_BASE_IMAGE
+FROM ${HERMES_BASE_IMAGE}
+
+USER root
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        gh \
+        jq \
+        rsync \
+        zip \
+        unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --chown=0:0 runtime/ /opt/secure/
+RUN chmod 0755 \
+      /opt/secure/run-stack.sh \
+      /opt/secure/supervisor.py \
+      /opt/secure/healthcheck.py \
+      /opt/secure/export_outbox.py \
+    && chmod 0644 /opt/secure/config.default.yaml \
+    && mkdir -p /run/secrets \
+    && touch /run/secrets/hermes.env \
+    && chmod 0555 /opt/secure \
+    && (find /usr/bin /usr/sbin /bin /sbin -xdev -type f -perm /6000 -exec chmod a-s {} + 2>/dev/null || true)
+
+# Temporary workaround for upstream Hermes QQAdapter.connect regression.
+# Safe to keep after upstream fixes it: the operation is idempotent.
+RUN python -c "from pathlib import Path; import gateway.platforms.qqbot.adapter as m; p=Path(m.__file__); s=p.read_text(encoding='utf-8'); old='async def connect(self) -> bool:'; new='async def connect(self, *, is_reconnect: bool = False) -> bool:'; assert old in s or new in s, f'Unexpected QQAdapter.connect signature in {p}'; patched=s.replace(old, new); compile(patched, str(p), 'exec'); p.write_text(patched, encoding='utf-8'); [q.unlink() for q in (p.parent / '__pycache__').glob('adapter.*.pyc')]; print(f'Patched QQAdapter: {p}')"
+USER 10000:10000
+WORKDIR /opt/data/workspace
+
+ENTRYPOINT ["/opt/secure/run-stack.sh"]

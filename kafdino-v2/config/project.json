@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 2,
+  "project": "Kafdino Sandbox",
+  "platform": "windows",
+  "generatedConfig": ".devcontainer/devcontainer.json"
+}

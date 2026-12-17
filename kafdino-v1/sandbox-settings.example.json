@@ -1,0 +1,45 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -fsS --max-time 3 -H 'X-Notify-Token: REPLACE_WITH_TOKEN' --data-raw 'Claude: Stop' http://host.docker.internal:42729/notify/ >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -fsS --max-time 3 -H 'X-Notify-Token: REPLACE_WITH_TOKEN' --data-raw 'Claude: Notification' http://host.docker.internal:42729/notify/ >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -fsS --max-time 3 -H 'X-Notify-Token: REPLACE_WITH_TOKEN' --data-raw 'Claude: PermissionRequest' http://host.docker.internal:42729/notify/ >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -fsS --max-time 3 -H 'X-Notify-Token: REPLACE_WITH_TOKEN' --data-raw 'Claude: PreToolUse' http://host.docker.internal:42729/notify/ >/dev/null 2>&1 || true"
+          }
+        ],
+        "matcher": "AskUserQuestion"
+      }
+    ]
+  }
+}

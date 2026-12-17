@@ -1,0 +1,9 @@
+# Runtime state. This entire directory is local to one installation.
+.local/
+
+# Generated from devcontainer.template.json by maintenance\Setup.cmd.
+.devcontainer/devcontainer.json
+
+# Test/build scratch files.
+tests/.tmp/
+*.log

@@ -1,0 +1,218 @@
+services:
+  state-init:
+    image: ${STATE_INIT_IMAGE_REF:?Run Hermes-V2.cmd and choose Install first}
+    user: "0:0"
+    network_mode: "none"
+    restart: "no"
+    read_only: true
+    pids_limit: 32
+    mem_limit: 64m
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - hermes-home:/opt/data
+      - hermes-workspace:/opt/data/workspace
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        mkdir -p \
+          /opt/data/workspace \
+          /opt/data/outbox \
+          /opt/data/cache \
+          /opt/data/logs \
+          /opt/data/.local
+        chown -R 10000:10000 \
+          /opt/data \
+          /opt/data/workspace
+        chmod 0700 \
+          /opt/data \
+          /opt/data/workspace \
+          /opt/data/outbox \
+          /opt/data/cache \
+          /opt/data/logs \
+          /opt/data/.local
+
+  egress-guard:
+    build:
+      context: .
+      dockerfile: netguard/Dockerfile
+      args:
+        NETGUARD_BASE_IMAGE: ${NETGUARD_IMAGE_REF:?Run Hermes-V2.cmd and choose Install first}
+    image: ${EGRESS_RUNTIME_IMAGE}
+    restart: unless-stopped
+    user: "0:0"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 32
+    mem_limit: 96m
+    cpus: 0.25
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-9119}:9119"
+    tmpfs:
+      - /run:rw,nosuid,nodev,noexec,size=8m,mode=0755
+      - /tmp:rw,nosuid,nodev,noexec,size=8m,mode=1777
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    environment:
+      HERMES_UID: "10000"
+      GUARD_UID: "10001"
+      HERMES_LOOPBACK_TCP_PORTS: "9119"
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/sbin/egress-healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  hermes:
+    build:
+      context: .
+      dockerfile: Dockerfile.hermes
+      args:
+        HERMES_BASE_IMAGE: ${HERMES_IMAGE_REF:?Run Hermes-V2.cmd and choose Install first}
+    image: ${HERMES_RUNTIME_IMAGE}
+    user: "10000:10000"
+    network_mode: "service:egress-guard"
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+      egress-guard:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 768
+    mem_limit: ${HERMES_MEMORY_LIMIT:-6g}
+    cpus: ${HERMES_CPU_LIMIT:-4.0}
+    stop_grace_period: 30s
+    shm_size: ${HERMES_SHM_SIZE:-1g}
+    environment:
+      HOME: /opt/data
+      HERMES_HOME: /opt/data
+      HERMES_WRITE_SAFE_ROOT: /opt/data
+      HERMES_GATEWAY_NO_SUPERVISE: "1"
+      HERMES_LAZY_INSTALL_TARGET: /opt/data/lazy-packages
+      PYTHONUSERBASE: /opt/data/.local
+      NPM_CONFIG_PREFIX: /opt/data/.local
+      XDG_CACHE_HOME: /opt/data/cache
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - hermes-home:/opt/data
+      - hermes-workspace:/opt/data/workspace
+      - type: bind
+        source: ${HERMES_INBOX_DIR}
+        target: /input
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HERMES_SECRETS_FILE}
+        target: /opt/data/.env
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1g,mode=1777
+      - /run/hermes:rw,nosuid,nodev,noexec,size=16m,mode=0700
+    healthcheck:
+      test: ["CMD", "python", "/opt/hermes-v2/healthcheck.py"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  exporter:
+    profiles: ["tools"]
+    image: ${HERMES_RUNTIME_IMAGE}
+    user: "10000:10000"
+    network_mode: "none"
+    entrypoint: ["python", "/opt/hermes-v2/export_outbox.py"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 1g
+    environment:
+      EXPORT_NAME: ${EXPORT_NAME:-manual-export}
+    volumes:
+      - type: volume
+        source: hermes-home
+        target: /opt/data
+        read_only: true
+      - type: bind
+        source: ${HERMES_EXPORT_DIR}
+        target: /export
+        read_only: false
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
+
+  backup:
+    profiles: ["tools"]
+    image: ${HERMES_RUNTIME_IMAGE}
+    user: "10000:10000"
+    network_mode: "none"
+    entrypoint: ["python", "/opt/hermes-v2/backup_state.py"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 1g
+    environment:
+      BACKUP_NAME: ${BACKUP_NAME:-manual-backup}
+    volumes:
+      - type: volume
+        source: hermes-home
+        target: /source/home
+        read_only: true
+      - type: volume
+        source: hermes-workspace
+        target: /source/workspace
+        read_only: true
+      - type: bind
+        source: ${HERMES_BACKUP_DIR}
+        target: /backup
+        read_only: false
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
+
+volumes:
+  hermes-home:
+    name: ${HERMES_HOME_VOLUME}
+  hermes-workspace:
+    name: ${HERMES_WORKSPACE_VOLUME}

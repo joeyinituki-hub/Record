@@ -1,0 +1,32 @@
+# The image build is intentionally an allowlist.  Never send .local credentials,
+# backups, generated devcontainer state, host scripts, docs, or test artifacts to
+# the Docker builder (including a future remote builder).
+**
+
+!.dockerignore
+!.devcontainer/
+!.devcontainer/Dockerfile
+!.devcontainer/devcontainer.template.json
+!.devcontainer/scripts/
+!.devcontainer/scripts/claude-wrapper
+!.devcontainer/scripts/container-start.sh
+!.devcontainer/scripts/kafdino-install-vscode-extensions
+!.devcontainer/scripts/kafdino-network.py
+!.devcontainer/scripts/kafdino-notify
+!.devcontainer/scripts/kafdino-refresh-ca
+!.devcontainer/scripts/kafdino-selective-home-migrate
+!.devcontainer/scripts/kafdino-tls-doctor
+!.devcontainer/scripts/kafdino-watch-codex-input
+!.devcontainer/scripts/verify-container.sh
+
+!attaches/
+!attaches/codex-switch-0.1.2.vsix
+!attaches/still-current-theme-0.2.1.vsix
+
+!config/
+!config/claude-settings.template.json
+!config/codex-config.template.toml
+!config/versions.env
+!config/npm-tools/
+!config/npm-tools/package.json
+!config/npm-tools/package-lock.json

@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+token_file="/opt/kafdino-runtime/secrets/notify-token"
+port="${KAFDINO_NOTIFY_PORT:-}"
+path="${KAFDINO_NOTIFY_PATH:-}"
+
+if [[ ! -r "$token_file" || -z "$port" || -z "$path" ]]; then
+  # A missing bridge configuration is a delivery failure. Returning success
+  # would make the request_user_input watcher permanently deduplicate an
+  # event that was never sent to the host.
+  exit 1
+fi
+
+if [[ "${1:-}" == "--codex" ]]; then
+  notification_json="${2:-}"
+
+  # Codex invokes the same top-level notify command for automatically spawned
+  # subagent threads. A short-lived subagent can finish just after the main
+  # agent starts, which otherwise looks like an incorrect early completion.
+  # Match the proven v1 behavior: only a known, non-subagent thread may notify.
+  # Keep an empty payload working for the explicit manual smoke-test command.
+  if [[ -n "$notification_json" ]]; then
+    if python3 - "$notification_json" "${CODEX_HOME:-${HOME}/.codex}/state_5.sqlite" <<'PY'
+import json
+import os
+import sqlite3
+import sys
+
+try:
+    payload = json.loads(sys.argv[1])
+    thread_id = (
+        payload.get("thread-id")
+        or payload.get("thread_id")
+        or payload.get("threadId")
+    )
+    db_path = sys.argv[2]
+    if not thread_id or not os.path.exists(db_path):
+        sys.exit(0)
+
+    connection = sqlite3.connect(
+        f"file:{db_path}?mode=ro",
+        uri=True,
+        timeout=0.2,
+    )
+    row = connection.execute(
+        "select thread_source, agent_role, agent_path from threads where id = ?",
+        (thread_id,),
+    ).fetchone()
+    connection.close()
+
+    if not row:
+        # Short-lived subagents can notify before their row is persisted.
+        sys.exit(0)
+    if row[0] == "subagent" or row[1] or row[2]:
+        sys.exit(0)
+except Exception:
+    # Unknown or partially persisted threads are not safe to notify.
+    sys.exit(0)
+
+# A known main thread should continue to the host notification bridge.
+sys.exit(1)
+PY
+    then
+      exit 0
+    fi
+  fi
+  message="Codex 答完了"
+elif [[ "${1:-}" == "--codex-input" ]]; then
+  message="Codex 需要你选择"
+else
+  message="${1:-沙盒有更新}"
+fi
+
+token="$(<"$token_file")"
+curl --silent --show-error --max-time 2 \
+  --fail \
+  --noproxy '*' \
+  --request POST \
+  --header "X-Notify-Token: ${token}" \
+  --header "Content-Type: text/plain; charset=utf-8" \
+  --data-binary "$message" \
+  "http://host.docker.internal:${port}${path}" \
+  >/dev/null 2>&1

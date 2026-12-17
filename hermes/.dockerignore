@@ -1,0 +1,8 @@
+*
+!Dockerfile.hermes
+!runtime/**
+!netguard/**
+runtime/**/__pycache__/**
+runtime/**/*.pyc
+netguard/**/__pycache__/**
+netguard/**/*.pyc
