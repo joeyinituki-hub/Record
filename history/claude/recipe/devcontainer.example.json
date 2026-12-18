@@ -1,0 +1,34 @@
+{
+  "name": "Claude Code Sandbox",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "remoteUser": "coder",
+  "workspaceFolder": "/home/coder/workspace",
+  "workspaceMount": "source=${localWorkspaceFolder}/.devcontainer,target=/sandbox-recipe,type=bind,readonly",
+  "initializeCommand": [
+    "powershell",
+    "-NoProfile",
+    "-WindowStyle",
+    "Hidden",
+    "-Command",
+    "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${localWorkspaceFolder}/notify-bridge/listener.ps1'"
+  ],
+  "mounts": [
+    "source=claude-sandbox-home,target=/home/coder,type=volume",
+    "source=${localWorkspaceFolder}/sandbox-settings.json,target=/sandbox-master/settings.json,type=bind,readonly"
+  ],
+  "postStartCommand": "mkdir -p /home/coder/.claude && cp -f /sandbox-master/settings.json /home/coder/.claude/settings.json",
+  "runArgs": [
+    "--read-only",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--memory=5g",
+    "--cpus=1.5",
+    "--pids-limit=512",
+    "--tmpfs=/tmp:rw,noexec,nosuid,size=512m"
+  ],
+  "containerEnv": {
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  }
+}

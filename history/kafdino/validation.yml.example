@@ -1,0 +1,152 @@
+name: Kafdino v0 validation
+
+on:
+  push:
+    paths:
+      - "v0/**"
+      - ".github/workflows/kafdino-v0.yml"
+  pull_request:
+    paths:
+      - "v0/**"
+      - ".github/workflows/kafdino-v0.yml"
+  workflow_dispatch:
+    inputs:
+      run_extended:
+        description: "Build and test the large extended image"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kafdino-v0-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-validation:
+    name: Windows PowerShell 5.1
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Static checks
+        shell: powershell
+        run: >-
+          powershell.exe -NoProfile -ExecutionPolicy Bypass
+          -File v0\tests\Test-Static.ps1
+
+      - name: Panel checks
+        shell: powershell
+        run: >-
+          powershell.exe -NoProfile -ExecutionPolicy Bypass
+          -File v0\tests\Test-Panel.ps1 -RequireWindowsScriptHost
+
+      - name: Listener authentication checks
+        shell: powershell
+        run: >-
+          powershell.exe -NoProfile -ExecutionPolicy Bypass
+          -File v0\tests\Test-ListenerAuth.ps1
+
+      - name: Host safety checks
+        shell: powershell
+        run: >-
+          powershell.exe -NoProfile -ExecutionPolicy Bypass
+          -File v0\tests\Test-HostSafety.ps1
+
+      - name: Verify release mirror
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sourceRoot = (Resolve-Path "v0").Path
+          $releaseRoot = (Resolve-Path "v0\release").Path
+          $failures = New-Object System.Collections.Generic.List[string]
+          $sourceFiles = New-Object System.Collections.Generic.List[string]
+          foreach ($directory in @(
+              ".devcontainer", "attaches", "config", "docs", "host", "maintenance", "tests"
+          )) {
+              Get-ChildItem -LiteralPath (Join-Path $sourceRoot $directory) `
+                  -Recurse -Force -File | ForEach-Object {
+                      $sourceFiles.Add($_.FullName.Substring($sourceRoot.Length + 1))
+                  }
+          }
+          foreach ($rootFile in @(
+              ".dockerignore", ".gitattributes", ".gitignore", "Panel.vbs", "README.md"
+          )) {
+              $sourceFiles.Add($rootFile)
+          }
+          foreach ($relativePath in $sourceFiles) {
+              if (-not (Test-Path -LiteralPath (Join-Path $releaseRoot $relativePath) -PathType Leaf)) {
+                  $failures.Add("源码文件没有发布包对应项：$relativePath")
+              }
+          }
+          Get-ChildItem -LiteralPath $releaseRoot -Recurse -Force -File | ForEach-Object {
+              $relativePath = $_.FullName.Substring($releaseRoot.Length + 1)
+              if ($relativePath -eq "RELEASE.md") { return }
+              $sourcePath = Join-Path $sourceRoot $relativePath
+              if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+                  $failures.Add("发布包文件没有源码对应项：$relativePath")
+                  return
+              }
+              $sourceHash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash
+              $releaseHash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+              if ($sourceHash -ne $releaseHash) {
+                  $failures.Add("发布包与源码不一致：$relativePath")
+              }
+          }
+          if ($failures.Count -gt 0) {
+              $failures | ForEach-Object { Write-Error $_ }
+              exit 1
+          }
+          Write-Host "发布包镜像与源码一致。"
+
+  standard-runtime:
+    name: Standard image and runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DOCKER_BUILDKIT: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build current standard image
+        run: |
+          docker build --pull --progress=plain \
+            --build-arg KAFDINO_PROFILE=standard \
+            --tag kafdino-v2:ci-standard \
+            --file v0/.devcontainer/Dockerfile \
+            v0
+
+      - name: Test the built image
+        shell: pwsh
+        run: >-
+          ./v0/tests/Test-ContainerRuntime.ps1
+          -Image kafdino-v2:ci-standard
+          -ExpectedProfile standard
+
+  extended-runtime:
+    name: Extended image and runtime (manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_extended
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      DOCKER_BUILDKIT: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build current extended image
+        run: |
+          docker build --pull --progress=plain \
+            --build-arg KAFDINO_PROFILE=extended \
+            --tag kafdino-v2:ci-extended \
+            --file v0/.devcontainer/Dockerfile \
+            v0
+
+      - name: Test the built image
+        shell: pwsh
+        run: >-
+          ./v0/tests/Test-ContainerRuntime.ps1
+          -Image kafdino-v2:ci-extended
+          -ExpectedProfile extended

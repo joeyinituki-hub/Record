@@ -31,3 +31,7 @@ python -B kafdino-v2/tests/test_subscription_download.py
 ```
 
 双卷版完成本地依赖准备后，在已安装 Node.js 和 PowerShell 的 Windows 环境中运行 `kafdino-v2/tests/Test-Static.ps1`。容器运行测试见[双卷版测试说明](kafdino-v2/tests/README.md)。这些测试和源码检查覆盖范围不同，请在独立实例上做部署验证。
+
+## 工程沿革
+
+[设计稿、早期通知桥、验证流程和旧版安全审计](history/README.md)记录了三个项目的演进及复原注意事项。
